@@ -1,0 +1,7 @@
+node_modules/
+logs/
+.DS_Store
+Thumbs.db
+*.log
+deploy-cpanel.zip
+
