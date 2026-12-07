@@ -122,6 +122,77 @@ app.post('/loginForm', (req, res) => {
   return res.status(401).json({ message: 'Invalid username or password.' });
 });
 
+function stripHtmlToText(html) {
+  return (html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n\n')
+    .replace(/<\/div>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function escapeHtml(str) {
+  return (str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildEmailPayloads({ isEditor, htmlBody, realBody, firstName, addGreetings, addClosing, addSuggestions }) {
+  const senderName = (firstName || 'Sender').trim();
+  const rawHtml = (htmlBody || '').trim();
+  const baseText = (realBody || stripHtmlToText(rawHtml)).trim();
+  const inspectText = baseText.toLowerCase();
+
+  const alreadyHasGreeting = /^(hi|hello|hey|dear|greetings)\b/i.test(inspectText);
+  const alreadyHasClosing = /(best regards|kind regards|warm regards|sincerely|regards,|thanks & regards|thank you)\s*$/i.test(inspectText)
+    || /\b(best regards|kind regards|sincerely)\b/i.test(inspectText.slice(-120));
+
+  const greetingOptions = ['Hello,', 'Hi,', 'Hi there,'];
+  const pickedGreeting = greetingOptions[Math.floor(Math.random() * greetingOptions.length)];
+
+  if (isEditor) {
+    let htmlContent = rawHtml || `<p>${escapeHtml(baseText).replace(/\n/g, '<br>')}</p>`;
+    let textContent = baseText;
+
+    if (addGreetings && !alreadyHasGreeting) {
+      htmlContent = `<p>${pickedGreeting}</p>${htmlContent}`;
+      textContent = `${pickedGreeting}\n\n${textContent}`;
+    }
+
+    if (addClosing && !alreadyHasClosing) {
+      htmlContent += `<p><br>Best regards,<br>${escapeHtml(senderName)}</p>`;
+      textContent += `\n\nBest regards,\n${senderName}`;
+    }
+
+    if (addSuggestions) {
+      htmlContent += '<p style="font-size:12px;color:#666;margin-top:18px;border-top:1px solid #eee;padding-top:10px;">Feel free to reply if you have any questions or suggestions.</p>';
+      textContent += '\n\n---\nFeel free to reply if you have any questions or suggestions.';
+    }
+
+    return { html: htmlContent, text: textContent };
+  }
+
+  let textContent = baseText;
+  if (addGreetings && !alreadyHasGreeting) {
+    textContent = `${pickedGreeting}\n\n${textContent}`;
+  }
+  if (addClosing && !alreadyHasClosing) {
+    textContent += `\n\nBest regards,\n${senderName}`;
+  }
+  if (addSuggestions) {
+    textContent += '\n\n---\nFeel free to reply if you have any questions or suggestions.';
+  }
+
+  return { text: textContent };
+}
+
 // Send Gmail endpoint
 app.post('/sendGmail', (req, res) => {
   const {
@@ -218,15 +289,21 @@ app.post('/sendGmail', (req, res) => {
     const errors = [];
 
     const cleanAppPass = (appPass || '').replace(/\s+/g, '');
+    const cleanSentFrom = sentFrom.trim();
+    const cleanFirstName = (firstName || '').trim();
+    const cleanSubject = (subject || '(No Subject)').trim();
     const usePort587 = Boolean(isPort587);
 
-    // Setup Nodemailer Gmail transport
+    // Setup Nodemailer Gmail transport with single pooled connection (fast + natural pacing)
     const transporter = nodemailer.createTransport({
+      pool: true,
+      maxConnections: 1,
+      maxMessages: 100,
       host: 'smtp.gmail.com',
       port: usePort587 ? 587 : 465,
       secure: !usePort587,
       auth: {
-        user: sentFrom,
+        user: cleanSentFrom,
         pass: cleanAppPass
       },
       tls: {
@@ -239,33 +316,25 @@ app.post('/sendGmail', (req, res) => {
       const indexStr = `[${i + 1}/${totalRequested}]`;
 
       try {
-        let content = isEditor ? (htmlBody || realBody || '') : (realBody || '');
-
-        if (addGreetings) {
-          const greetingText = isEditor ? '<p>Hello,</p>' : 'Hello,\n\n';
-          content = greetingText + content;
-        }
-
-        if (addClosing) {
-          const senderName = firstName || 'Sender';
-          const closingText = isEditor
-            ? `<p><br>Best regards,<br>${senderName}</p>`
-            : `\n\nBest regards,\n${senderName}`;
-          content = content + closingText;
-        }
-
-        if (addSuggestions) {
-          const suggestionText = isEditor
-            ? '<p style="font-size:11px;color:#888;margin-top:20px;border-top:1px solid #eee;padding-top:10px;">Feel free to reply if you have questions or suggestions.</p>'
-            : '\n\n---\nFeel free to reply if you have questions or suggestions.';
-          content = content + suggestionText;
-        }
+        const messageContent = buildEmailPayloads({
+          isEditor,
+          htmlBody,
+          realBody,
+          firstName: cleanFirstName,
+          addGreetings,
+          addClosing,
+          addSuggestions
+        });
 
         const mailOptions = {
-          from: `"${firstName || sentFrom}" <${sentFrom}>`,
+          from: `"${cleanFirstName || cleanSentFrom}" <${cleanSentFrom}>`,
           to: recipient,
-          subject: subject || '(No Subject)',
-          ...(isEditor ? { html: content } : { text: content })
+          replyTo: cleanSentFrom,
+          subject: cleanSubject,
+          headers: {
+            'X-Entity-Ref-ID': crypto.randomUUID()
+          },
+          ...messageContent
         };
 
         await transporter.sendMail(mailOptions);
@@ -283,12 +352,15 @@ app.post('/sendGmail', (req, res) => {
         appendLog(`[FAILED]  ${indexStr} -> Failed to: ${recipient} | Error: ${errMsg}`);
       }
 
-      // Delay between emails if enabled
+      // Natural random delay between emails if enabled (1.5s - 3.0s)
       if (shouldDelay && i < eMails.length - 1) {
-        appendLog(`[INFO] Delaying 2 seconds before next recipient...`);
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        const delayMs = 1500 + Math.floor(Math.random() * 1500);
+        appendLog(`[INFO] Delaying ${(delayMs / 1000).toFixed(1)}s before next recipient...`);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
       }
     }
+
+    try { transporter.close(); } catch (_) {}
 
     const job = jobs.get(jobId);
     if (job) {
